@@ -80,3 +80,6 @@ The live WeChat integration test is intentionally not run in GitHub Actions beca
 No open-source license is currently included. Without a license, the project remains publicly visible if the repository is public, but reuse and redistribution are not automatically granted.
 
 Add a license only after deciding what permissions you want to give other people.
+
+## License for future distribution
+Use the current LICENSE and NOTICE.md for newly distributed material that is validly covered by the new restricted-use license. Retain historical attribution and all independently applicable third-party terms. Earlier MIT grants are unaffected.

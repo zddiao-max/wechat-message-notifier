@@ -58,3 +58,5 @@
 - 本机实测普通后台 CPU 约 0.13%；不同设备会有差异。
 - 工作集内存约 57～66 MB，日志总占用约不超过 4 MB。
 - 通知中心功能依赖 Windows 中为本程序启用通知权限。
+
+License notice (2026-12-23): see LICENSE and NOTICE.md. Previously granted MIT rights and independent third-party licenses remain unaffected.

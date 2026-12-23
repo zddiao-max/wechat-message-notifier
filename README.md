@@ -1,5 +1,9 @@
 # WeChat Message Notifier
 
+> **License change (2026-12-23): ZDDIAO-MAX Restricted Use License 1.0 — No Anthropic / Claude.**
+> Free use and commercial use remain available subject to the new license, except for the restricted entities and systems defined in [LICENSE](LICENSE). See [AI_POLICY.md](AI_POLICY.md).
+> 本项目自本次变更起，对所有者有权重新许可的材料采用自定义源码公开许可（非标准开源许可证）。此前合法取得的 MIT 授权与第三方许可不受影响。
+
 适用于 Windows 微信 4.x 的本地消息提醒器。当前版本：**3.1.0**。
 
 程序从微信公开的 Windows UI Automation 会话列表读取联系人、消息摘要和未读状态，并仅使用 Windows 系统通知横幅和通知中心提醒。

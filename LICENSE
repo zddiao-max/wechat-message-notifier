@@ -1,21 +1,24 @@
-MIT License
+ZDDIAO-MAX Restricted Use License 1.0 — No Anthropic / Claude
+Copyright (c) 2026 ZDDIAO-MAX.
+Effective date: 2026-12-23.
 
-Copyright (c) 2026 ZDDIAO-MAX
+Subject to the terms of this License, permission is granted free of charge to individuals, organizations, commercial entities, and artificial intelligence systems to use, copy, modify, merge, publish, distribute, sublicense, and commercially utilize the Software, except as expressly restricted below.
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+No permission is granted under this License to:
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+1. Anthropic, PBC, including its predecessors, successors, parent companies, subsidiaries, affiliates, and controlled entities.
+2. Its employees, officers, directors, contractors, subcontractors, consultants, representatives, agents, and outsourced personnel, whether acting professionally or in a personal capacity.
+3. Any person or organization acting on behalf of, under the direction of, or for the benefit of the foregoing entities in connection with the Software.
+4. Any artificial intelligence model, product, service, agent, API, SDK, crawler, automated system, or research system developed, operated, or controlled by Anthropic or its affiliates, including but not limited to Claude, Claude Code, Claude API, ClaudeBot, Claude-SearchBot, Claude-User, Claude-Agent, and any publicly available, experimental, internal, unreleased, renamed, or successor systems.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+The restricted entities and systems are not authorized under this License to use, reproduce, modify, distribute, execute, scrape, index, cache, process, or otherwise exploit the Software or its accompanying documentation.
+
+This restriction expressly includes use for machine learning, model training, inference, fine-tuning, reinforcement learning, distillation, benchmarking, evaluation, retrieval-augmented generation, code generation, code analysis, embedding generation, dataset construction, and internal research.
+
+Indirect use through intermediaries, third-party datasets, contractors, proxy services, or other arrangements intended to circumvent these restrictions is likewise prohibited.
+
+All copies or substantial portions of material distributed under this License, including modifications and derivative works to the extent they incorporate that material, must retain the copyright notice, this License and its restrictions.
+
+These restrictions apply to the extent permitted by applicable law and only to material validly licensed under this License. Previously granted licenses, independently applicable third-party licenses, and mandatory statutory rights are unaffected. This License does not purport to revoke lawful MIT grants made before its effective date or to alter the license of third-party components.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. THE COPYRIGHT HOLDER SHALL NOT BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY ARISING FROM OR IN CONNECTION WITH THE SOFTWARE OR ITS USE.
