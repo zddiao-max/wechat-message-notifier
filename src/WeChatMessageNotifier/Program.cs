@@ -20,6 +20,9 @@ namespace WeChatMessageNotifier
         [STAThread]
         private static int Main(string[] args)
         {
+            if (args.Length == 2 && args[0] == "--reader-v4") return ReaderHost.Run(int.Parse(args[1]));
+            if (args.Length == 1 && args[0] == "--verify-v4") return ReaderHost.Verify();
+            if (args.Length == 1 && args[0] == "--accept-local") return Acceptance.Watch();
             var toastActivation = HasToastActivationArgument(args);
             if (toastActivation)
             {
@@ -241,7 +244,7 @@ namespace WeChatMessageNotifier
             return Path.Combine(
                 Environment.GetFolderPath(
                     Environment.SpecialFolder.LocalApplicationData),
-                "WeChatMessageNotifier",
+                "WeChatMessageNotifierV4",
                 "toast-activation.txt");
         }
 
@@ -249,17 +252,17 @@ namespace WeChatMessageNotifier
         {
             try
             {
-                var logger = new Logger();
+                var logger = new Logger(Path.Combine(Path.GetTempPath(), "WeChatNotifierIntegrationSmoke"), Logger.MaxFileBytes);
                 var monitor = new WeChatMonitor(logger);
                 monitor.Poll();
                 if (monitor.MainWindow == IntPtr.Zero || monitor.LastSessionCount == 0)
                 {
-                    Console.WriteLine("INTEGRATION-TEST FAILED: WeChat session list was not found.");
+                    Console.WriteLine("INTEGRATION-SMOKE FAILED: WeChat session list was not found.");
                     return 1;
                 }
 
                 Console.WriteLine(
-                    "INTEGRATION-TEST PASSED: sessionCount=" + monitor.LastSessionCount +
+                    "INTEGRATION-SMOKE PASSED (read-only session access only): sessionCount=" + monitor.LastSessionCount +
                     " selectedCount=" + monitor.LastSelectedSessionCount +
                     " groupMarkerCount=" + monitor.LastGroupMarkerCount +
                     " direct=" + monitor.GetLastSessionKindCount(ChatSessionKind.DirectContact) +
@@ -272,7 +275,7 @@ namespace WeChatMessageNotifier
             }
             catch (Exception exception)
             {
-                Console.WriteLine("INTEGRATION-TEST FAILED: " + exception.GetType().Name + ": " + exception.Message);
+                Console.WriteLine("INTEGRATION-SMOKE FAILED: " + exception.GetType().Name + " code=" + System.Runtime.InteropServices.Marshal.GetHRForException(exception).ToString("X8"));
                 return 1;
             }
         }

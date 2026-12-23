@@ -28,8 +28,10 @@ public sealed partial class TrayWindow : Window
         appWindow.Resize(new SizeInt32(MenuWidth, MenuHeight));
         appWindow.Move(new PointInt32(arguments.X - MenuWidth, arguments.Y - MenuHeight));
         ApplyWindowIcon();
-        SystemBackdrop = new DesktopAcrylicBackdrop();
-        ApplyTransparentTitleBar();
+        // Use the same wallpaper-driven material as the settings window.
+        // This keeps the tray surface visually consistent without sampling
+        // the app or desktop content directly behind it.
+        SystemBackdrop = WindowBackdropFactory.CreateWallpaperMica();
         MenuRoot.SizeChanged += MenuRoot_SizeChanged;
         StatusText.Text = string.IsNullOrWhiteSpace(arguments.MonitoringState)
             ? "状态：本地提醒器运行中"
@@ -51,20 +53,6 @@ public sealed partial class TrayWindow : Window
             TrayCommandStore.Write(this.arguments.CommandPath, command);
         }
         Close();
-    }
-
-    private void ApplyTransparentTitleBar()
-    {
-        if (!AppWindowTitleBar.IsCustomizationSupported())
-        {
-            return;
-        }
-
-        var titleBar = appWindow.TitleBar;
-        titleBar.BackgroundColor = Microsoft.UI.Colors.Transparent;
-        titleBar.InactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
-        titleBar.ButtonBackgroundColor = Microsoft.UI.Colors.Transparent;
-        titleBar.ButtonInactiveBackgroundColor = Microsoft.UI.Colors.Transparent;
     }
 
     private void ApplyWindowIcon()

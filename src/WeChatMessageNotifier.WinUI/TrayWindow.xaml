@@ -66,6 +66,7 @@
                     <Expander x:Name="DiagnosticExpander" HorizontalAlignment="Stretch">
                         <Expander.Header><StackPanel Orientation="Horizontal" Spacing="12"><SymbolIcon Symbol="Help" /><TextBlock Text="诊断与文件" /></StackPanel></Expander.Header>
                         <StackPanel Padding="16,2,0,2">
+                            <Button Style="{StaticResource TrayCommandStyle}" Tag="open-diagnostics" Click="CommandButton_Click"><StackPanel Orientation="Horizontal" Spacing="12"><SymbolIcon Symbol="Help" /><TextBlock Text="运行诊断…" /></StackPanel></Button>
                             <Button Style="{StaticResource TrayCommandStyle}" Tag="toggle-diagnostic-next" Click="CommandButton_Click"><StackPanel Orientation="Horizontal" Spacing="12"><SymbolIcon Symbol="View" /><TextBlock Text="下一次提醒显示分类" /></StackPanel></Button>
                             <Button Style="{StaticResource TrayCommandStyle}" Tag="log-wechat-windows" Click="CommandButton_Click"><StackPanel Orientation="Horizontal" Spacing="12"><SymbolIcon Symbol="Document" /><TextBlock Text="记录微信窗口结构" /></StackPanel></Button>
                             <Button Style="{StaticResource TrayCommandStyle}" Tag="open-settings-file" Click="CommandButton_Click"><StackPanel Orientation="Horizontal" Spacing="12"><SymbolIcon Symbol="Document" /><TextBlock Text="打开设置文件" /></StackPanel></Button>

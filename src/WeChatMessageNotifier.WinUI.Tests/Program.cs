@@ -1,4 +1,4 @@
-using System.Text;
+﻿using System.Text;
 
 namespace WeChatMessageNotifier.WinUI;
 
@@ -28,6 +28,9 @@ internal static class Program
 
     private static void TestLaunchArguments(ICollection<string> failures)
     {
+        var diagnostic = SettingsLaunchArguments.Parse("--diagnostics --diagnostics-path \"C:\\Local Data\\runtime.txt\" --command-path \"C:\\Local Data\\command.txt\"");
+        Expect(diagnostic.IsDiagnostics && diagnostic.DiagnosticsPath.EndsWith("runtime.txt", StringComparison.Ordinal) &&
+            !diagnostic.IsTrayMenu, "Diagnostics arguments lost local path or route.", failures);
         var parsed = SettingsLaunchArguments.Parse(
             "--tray --settings-path \"C:\\Local Data\\settings.json\" " +
             "--monitoring-state \"状态：已连接微信 · 11 个会话\" " +
@@ -52,6 +55,9 @@ internal static class Program
                UiLayoutPolicy.SelectTrayMode(620) == ResponsiveLayoutMode.TwoColumns &&
                UiLayoutPolicy.SelectTrayMode(980) == ResponsiveLayoutMode.ThreeColumns,
             "Tray responsive layout breakpoints regressed.", failures);
+        Expect(UiLayoutPolicy.UseCompactSettingsHeader(719) &&
+               !UiLayoutPolicy.UseCompactSettingsHeader(720),
+            "Settings header compact-layout breakpoint regressed.", failures);
     }
 
     private static void TestSettingsPersistence(ICollection<string> failures)

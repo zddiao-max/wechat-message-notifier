@@ -45,6 +45,8 @@ namespace WeChatMessageNotifier
         internal static extern int GetClassName(IntPtr hWnd, StringBuilder className, int maxCount);
         [DllImport("user32.dll")]
         private static extern bool GetWindowRect(IntPtr hWnd, out NativeRect rect);
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowPlacement(IntPtr hWnd, ref WindowPlacement placement);
         [DllImport("dwmapi.dll")]
         private static extern int DwmGetWindowAttribute(
             IntPtr hWnd, int attribute, out int value, int valueSize);
@@ -61,6 +63,14 @@ namespace WeChatMessageNotifier
             bounds = Rectangle.Empty;
             NativeRect nativeRect;
             if (!GetWindowRect(hWnd, out nativeRect)) return false;
+            // GetWindowRect on a minimized Qt shell returns an icon-sized
+            // rectangle at a negative coordinate. Read its normal placement
+            // without restoring it or changing the user's foreground window.
+            if (IsIconic(hWnd))
+            {
+                var placement = new WindowPlacement { Length = Marshal.SizeOf(typeof(WindowPlacement)) };
+                if (GetWindowPlacement(hWnd, ref placement)) nativeRect = placement.NormalPosition;
+            }
             bounds = Rectangle.FromLTRB(
                 nativeRect.Left, nativeRect.Top, nativeRect.Right, nativeRect.Bottom);
             return bounds.Width > 0 && bounds.Height > 0;
@@ -87,6 +97,17 @@ namespace WeChatMessageNotifier
                     hWnd, DwmwaCloaked, out cloaked, sizeof(int)) == 0 && cloaked != 0;
             }
             catch { return false; }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativePoint { internal int X, Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct WindowPlacement
+        {
+            internal int Length, Flags, ShowCommand;
+            internal NativePoint MinimumPosition, MaximumPosition;
+            internal NativeRect NormalPosition;
         }
 
         [StructLayout(LayoutKind.Sequential)]

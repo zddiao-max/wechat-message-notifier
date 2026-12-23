@@ -24,6 +24,23 @@ namespace WeChatMessageNotifier
         private readonly Dictionary<string, SessionNavigationInfo> navigationCatalog =
             new Dictionary<string, SessionNavigationInfo>(StringComparer.Ordinal);
         private IntPtr mainWindow;
+        private uint mainProcessId;
+        private string processIdentity;
+        private AutomationElement cachedSessionList;
+        private DateTime listDiscovered;
+        private AutomationElement pageList;
+        private WeChatPageKind pageKind;
+        private DateTime pageExpiry;
+        internal bool SnapshotOnly;
+        internal MonitorScan LastScan { get; private set; }
+
+        internal void Reconnect()
+        {
+            mainWindow = IntPtr.Zero;
+            cachedSessionList = null;
+            lastWindowSearch = DateTime.MinValue;
+        }
+
         private DateTime lastWindowSearch = DateTime.MinValue;
 
         internal WeChatMonitor(Logger logger)
@@ -67,7 +84,8 @@ namespace WeChatMessageNotifier
             {
                 using (var process = Process.GetProcessById((int)processId))
                 {
-                    return string.Equals(process.ProcessName, "Weixin", StringComparison.OrdinalIgnoreCase);
+                    return string.Equals(process.ProcessName, "Weixin", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(process.ProcessName, "WeChat", StringComparison.OrdinalIgnoreCase);
                 }
             }
             catch
@@ -78,112 +96,124 @@ namespace WeChatMessageNotifier
 
         internal IList<ChatSession> Poll()
         {
+            var timer = Stopwatch.StartNew();
+            var scan = new MonitorScan { State = ScanState.ListUnavailable };
+            LastSessionCount = LastSelectedSessionCount = LastGroupMarkerCount = 0;
+            lastKindCounts.Clear();
             try
             {
                 if (!EnsureMainWindow())
                 {
-                    return new ChatSession[0];
+                    scan.State = GetWeChatProcessIds().Count == 0 ? ScanState.NotRunning : ScanState.Reconnecting;
+                    return scan.Changes;
                 }
-
+                scan.Connected = true;
                 var root = AutomationElement.FromHandle(mainWindow);
-                if (root == null)
-                {
-                    mainWindow = IntPtr.Zero;
-                    return new ChatSession[0];
+                if (root == null) { Reconnect(); scan.Connected = false; scan.State = ScanState.Failed; return scan.Changes; }
+                var rawItems = ReadSessionItems(root);
+                if (cachedSessionList == null) { Reconnect(); scan.Connected=false; scan.State = ScanState.ListUnavailable; return scan.Changes; }
+                if (!object.ReferenceEquals(pageList,cachedSessionList) || DateTime.UtcNow >= pageExpiry) {
+                    pageKind = DeterminePageKind(root, rawItems.Count);
+                    pageList = cachedSessionList;
+                    pageExpiry = DateTime.UtcNow.AddSeconds(6);
                 }
-
-                var rawItems = FindSessionItems(root);
-                // DeterminePageKind performs additional UIA queries. It must
-                // be evaluated once per poll, not once for every chat row.
-                var sourcePageKind = DeterminePageKind(root, rawItems.Count);
+                var sourcePageKind = pageKind;
                 var sessions = new List<ChatSession>();
-                for (var index = 0; index < rawItems.Count; index++)
+                var skipped = 0;
+                foreach (var item in rawItems)
                 {
-                    string name;
-                    string automationId;
                     try
                     {
-                        name = rawItems[index].Current.Name;
-                        automationId = rawItems[index].Current.AutomationId;
-                    }
-                    catch (ElementNotAvailableException)
-                    {
-                        continue;
-                    }
-
-                    var session = SessionParser.Parse(
-                        name,
-                        index,
-                        automationId);
-                    if (session != null)
-                    {
+                        var session = SessionParser.Parse(item.Cached.Name, sessions.Count, item.Cached.AutomationId);
+                        if (session == null) { skipped++; continue; }
                         ApplySourcePageClassification(session, sourcePageKind);
-                        navigationCatalog[session.SessionKey] =
-                            new SessionNavigationInfo
-                            {
-                                SessionKey = session.SessionKey,
-                                DetectedKind = session.DetectedKind,
-                                SourcePageKind = sourcePageKind,
-                                LastSeenTime = DateTime.Now
-                            };
-                        object selectionPattern;
-                        if (rawItems[index].TryGetCurrentPattern(
-                            SelectionItemPattern.Pattern,
-                            out selectionPattern))
-                        {
-                            try
-                            {
-                                session.IsSelected =
-                                    ((SelectionItemPattern)selectionPattern)
-                                    .Current.IsSelected;
-                            }
-                            catch (ElementNotAvailableException)
-                            {
-                                session.IsSelected = false;
-                            }
-                        }
+                        var selected = item.GetCachedPropertyValue(SelectionItemPattern.IsSelectedProperty, true);
+                        session.IsSelected = selected is bool && (bool)selected;
                         sessions.Add(session);
+                        navigationCatalog[session.SessionKey] = new SessionNavigationInfo
+                        {
+                            SessionKey = session.SessionKey, DetectedKind = session.DetectedKind,
+                            SourcePageKind = sourcePageKind, LastSeenTime = DateTime.Now
+                        };
                     }
+                    catch (ElementNotAvailableException) { skipped++; }
+                    catch (InvalidOperationException) { skipped++; }
                 }
-
-                LastSessionCount = sessions.Count;
-                LastSelectedSessionCount = sessions.Count(
-                    delegate(ChatSession session) { return session.IsSelected; });
-                LastGroupMarkerCount = sessions.Count(
-                    delegate(ChatSession session)
-                    {
-                        return session.HasGroupMarker;
-                    });
+                foreach (var key in navigationCatalog.Where(x => DateTime.Now - x.Value.LastSeenTime > TimeSpan.FromHours(6))
+                    .Select(x => x.Key).ToArray()) navigationCatalog.Remove(key);
+                foreach (var key in navigationCatalog.OrderByDescending(x => x.Value.LastSeenTime).Skip(500)
+                    .Select(x => x.Key).ToArray()) navigationCatalog.Remove(key);
+                LastSessionCount = scan.SessionCount = sessions.Count;
+                LastSelectedSessionCount = sessions.Count(x => x.IsSelected);
+                LastGroupMarkerCount = sessions.Count(x => x.HasGroupMarker);
                 lastKindCounts.Clear();
                 foreach (var session in sessions)
-                {
-                    int count;
-                    lastKindCounts.TryGetValue(session.Kind, out count);
-                    lastKindCounts[session.Kind] = count + 1;
-                }
-                var changes = detector.Update(
-                    sessions,
-                    DateTime.Now,
-                    IsWeChatForeground());
-                if (detector.LastOutgoingSuppressedCount > 0)
-                {
-                    logger.Info(
-                        "Suppressed " +
-                        detector.LastOutgoingSuppressedCount +
-                        " outgoing message change(s).");
-                }
-                return changes;
+                { int count; lastKindCounts.TryGetValue(session.Kind, out count); lastKindCounts[session.Kind] = count + 1; }
+                scan.Foreground = IsWeChatForeground();
+                scan.State = skipped > 0 ? ScanState.Partial : sessions.Count == 0 ? ScanState.Empty : ScanState.Complete;
+                // Valid rows remain useful even when a different row failed.
+                scan.Source = processIdentity;
+                scan.Changes = SnapshotOnly ? sessions : detector.Update(sessions, DateTime.Now, scan.Foreground, true);
+                scan.Unchanged = detector.LastUnchangedCount;
+                return scan.Changes;
             }
-            catch (ElementNotAvailableException)
+            catch (Exception error)
             {
-                mainWindow = IntPtr.Zero;
-                return new ChatSession[0];
+                // Failure and a genuinely empty list are different states.
+                // No failed observation is allowed to alter the detector baseline.
+                scan.State = ScanState.Failed;
+                scan.Connected = false;
+                Reconnect();
+                // Detailed exceptions can contain provider text: log type/HRESULT only.
+                if (LastScan == null || LastScan.State != ScanState.Failed) logger.Error("UIA scan failed", error);
+                return scan.Changes;
             }
-            catch (Exception exception)
+            finally
             {
-                logger.Error("Polling failed", exception);
-                mainWindow = IntPtr.Zero;
-                return new ChatSession[0];
+                scan.Milliseconds = timer.Elapsed.TotalMilliseconds;
+                LastScan = scan;
+            }
+        }
+
+        private List<AutomationElement> ReadSessionItems(AutomationElement root)
+        {
+            var now = DateTime.UtcNow;
+            // A page replacement can leave a live, but hidden, old list in the
+            // provider tree. Prefer rediscovery when the shell itself is visible.
+            if (cachedSessionList != null && NativeMethods.IsWindowVisible(mainWindow) &&
+                !NativeMethods.IsIconic(mainWindow) && cachedSessionList.Current.IsOffscreen)
+                cachedSessionList = null;
+            if (cachedSessionList == null || now - listDiscovered > TimeSpan.FromSeconds(30))
+            {
+                FindSessionItems(root, out cachedSessionList);
+                listDiscovered = now;
+            }
+            if (cachedSessionList == null) {
+                // Qt may provide stable rows under a pane rather than a List.
+                var fallback = new CacheRequest();
+                fallback.Add(AutomationElement.NameProperty);
+                fallback.Add(AutomationElement.AutomationIdProperty);
+                fallback.Add(SelectionItemPattern.IsSelectedProperty);
+                using(fallback.Activate()){
+                    var rows = root.FindAll(TreeScope.Descendants,new PropertyCondition(AutomationElement.ControlTypeProperty,ControlType.ListItem))
+                        .Cast<AutomationElement>().Where(x=>(x.Cached.AutomationId??"").StartsWith("session_item_",StringComparison.Ordinal)).ToList();
+                    if(rows.Count>0){cachedSessionList=root;listDiscovered=DateTime.MinValue;}
+                    return rows;
+                }
+            }
+            var request = new CacheRequest();
+            request.Add(AutomationElement.NameProperty);
+            request.Add(AutomationElement.AutomationIdProperty);
+            request.Add(SelectionItemPattern.IsSelectedProperty);
+            request.TreeScope = TreeScope.Element;
+            using (request.Activate())
+            {
+                var items = cachedSessionList.FindAll(TreeScope.Children,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem));
+                // Refresh immediately after an empty cached list; keep this
+                // observation explicit rather than interpreting it as no messages.
+                if (items.Count == 0) listDiscovered = DateTime.MinValue;
+                return items.Cast<AutomationElement>().ToList();
             }
         }
 
@@ -468,10 +498,13 @@ namespace WeChatMessageNotifier
 
         private bool EnsureMainWindow()
         {
+            uint owner;
             if (mainWindow != IntPtr.Zero && NativeMethods.IsWindow(mainWindow))
             {
-                return true;
+                NativeMethods.GetWindowThreadProcessId(mainWindow, out owner);
+                if (owner == mainProcessId) return true;
             }
+            if (mainWindow != IntPtr.Zero) Reconnect();
 
             if ((DateTime.Now - lastWindowSearch).TotalSeconds < 5)
             {
@@ -479,8 +512,7 @@ namespace WeChatMessageNotifier
             }
 
             lastWindowSearch = DateTime.Now;
-            var processIds = new HashSet<uint>(
-                Process.GetProcessesByName("Weixin").Select(delegate(Process process) { return (uint)process.Id; }));
+            var processIds = GetWeChatProcessIds();
             if (processIds.Count == 0)
             {
                 return false;
@@ -500,7 +532,7 @@ namespace WeChatMessageNotifier
             }, IntPtr.Zero);
 
             IntPtr best = IntPtr.Zero;
-            var bestScore = -1;
+            var bestScore = int.MinValue;
             foreach (var candidate in candidates)
             {
                 try
@@ -513,6 +545,7 @@ namespace WeChatMessageNotifier
 
                     var snapshot = InspectWindow(candidate, root);
                     var score = snapshot.MainShellScore;
+                    if (snapshot.HasStableSessionIdentity) score += 500;
                     if (snapshot.Role == WeChatWindowRole.MainShell && score > bestScore)
                     {
                         best = candidate;
@@ -527,7 +560,15 @@ namespace WeChatMessageNotifier
 
             if (best != IntPtr.Zero)
             {
+                NativeMethods.GetWindowThreadProcessId(best, out mainProcessId);
+                string identity;
+                using (var process = Process.GetProcessById((int)mainProcessId))
+                    identity = mainProcessId + ":" + process.StartTime.ToUniversalTime().Ticks;
+                if (processIdentity != null && processIdentity != identity)
+                { detector.Reset(); navigationCatalog.Clear(); }
+                processIdentity = identity;
                 mainWindow = best;
+                cachedSessionList = null;
                 logger.Info("Attached to WeChat main shell window.");
                 return true;
             }
@@ -535,12 +576,28 @@ namespace WeChatMessageNotifier
             return false;
         }
 
+        private static HashSet<uint> GetWeChatProcessIds()
+        {
+            var ids = new HashSet<uint>();
+            foreach (var name in new[] { "Weixin", "WeChat" })
+                foreach (var process in Process.GetProcessesByName(name))
+                    using (process) { try { ids.Add((uint)process.Id); } catch (InvalidOperationException) { } }
+            return ids;
+        }
+
         private static List<AutomationElement> FindSessionItems(AutomationElement root)
+        {
+            AutomationElement ignored;
+            return FindSessionItems(root, out ignored);
+        }
+
+        private static List<AutomationElement> FindSessionItems(AutomationElement root, out AutomationElement bestList)
         {
             var lists = root.FindAll(
                 TreeScope.Descendants,
                 new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.List));
 
+            bestList = null;
             var best = new List<AutomationElement>();
             var bestScore = -1;
             foreach (AutomationElement list in lists)
@@ -549,7 +606,7 @@ namespace WeChatMessageNotifier
                     TreeScope.Children,
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem));
                 var candidates = new List<AutomationElement>();
-                var multilineCount = 0;
+                var multilineCount = 0; bool stable = false;
 
                 foreach (AutomationElement child in children)
                 {
@@ -557,6 +614,7 @@ namespace WeChatMessageNotifier
                     try
                     {
                         name = child.Current.Name ?? string.Empty;
+                        stable |= (child.Current.AutomationId ?? "").StartsWith("session_item_",StringComparison.Ordinal);
                     }
                     catch
                     {
@@ -572,10 +630,12 @@ namespace WeChatMessageNotifier
 
                 // The navigation list has short one-line names. The real chat
                 // session list consistently contains multiline accessible names.
-                var score = multilineCount * 10 + candidates.Count;
-                if (score > bestScore && multilineCount > 0)
+
+                var score = (stable ? 100000 : 0) + multilineCount * 10 + candidates.Count + (list.Current.IsOffscreen ? 0 : 10000);
+                if (score > bestScore && (stable || multilineCount > 0))
                 {
                     best = candidates;
+                    bestList = list;
                     bestScore = score;
                 }
             }
@@ -633,7 +693,13 @@ namespace WeChatMessageNotifier
             NativeMethods.TryGetWindowBounds(hWnd, out bounds);
             uint processId;
             NativeMethods.GetWindowThreadProcessId(hWnd, out processId);
-            var sessionCount = FindSessionItems(root).Count;
+            var sessionItems = FindSessionItems(root);
+            var sessionCount = sessionItems.Count;
+            var stableSessionIdentity = sessionItems.Any(delegate(AutomationElement item)
+            {
+                try { return (item.Current.AutomationId ?? string.Empty).StartsWith("session_item_", StringComparison.Ordinal); }
+                catch (ElementNotAvailableException) { return false; }
+            });
             var hasBack = FindBackButton(root) != null;
             var hasService = ContainsStableLabel(root, "服务号", "Service Accounts");
             var hasMessages = FindMessagesNavigation(root) != null;
@@ -648,11 +714,12 @@ namespace WeChatMessageNotifier
                 IsZoomed = NativeMethods.IsZoomed(hWnd),
                 IsCloaked = NativeMethods.IsWindowCloaked(hWnd),
                 SessionRowCount = sessionCount,
+                HasStableSessionIdentity = stableSessionIdentity,
                 HasBackButton = hasBack,
                 HasServiceAccountMarker = hasService,
                 HasNavigationStructure = hasMessages,
                 HasConversationStructure = hasBack,
-                PageKind = DeterminePageKind(root)
+                PageKind = DeterminePageKind(root, sessionCount)
             };
             var screen = bounds.IsEmpty ? Rectangle.Empty : Screen.FromRectangle(bounds).Bounds;
             var largeShell = !bounds.IsEmpty &&
@@ -666,18 +733,27 @@ namespace WeChatMessageNotifier
             snapshot.MainShellScore = (snapshot.IsVisible ? 100 : 0) +
                 (largeShell ? 80 : 0) +
                 (hasMessages ? 60 : 0) +
+                (stableSessionIdentity ? 100 : 0) +
                 (sessionCount > 0 ? Math.Min(30, sessionCount) : 0) -
                 (snapshot.IsCloaked ? 200 : 0) -
                 (!largeShell && hasBack ? 80 : 0) +
                 (servicePageShell ? 70 : 0);
-            snapshot.Role = snapshot.IsCloaked || !snapshot.IsVisible
+            snapshot.Role = ClassifyWindow(snapshot, largeShell);
+            return snapshot;
+        }
+
+        internal static WeChatWindowRole ClassifyWindow(WeChatWindowSnapshot snapshot, bool largeShell)
+        {
+            // Stable session IDs are stronger evidence than geometry; a small,
+            // minimized or tray-hidden shell can still expose a usable list.
+            return snapshot.IsCloaked
                 ? WeChatWindowRole.Auxiliary
-                : largeShell && (hasMessages || sessionCount > 0 || servicePageShell)
+                : snapshot.HasStableSessionIdentity || snapshot.HasNavigationStructure ||
+                    largeShell && (snapshot.SessionRowCount > 0 || snapshot.HasBackButton && snapshot.HasServiceAccountMarker)
                     ? WeChatWindowRole.MainShell
-                    : hasBack && !hasMessages
+                    : snapshot.HasBackButton && !snapshot.HasNavigationStructure
                         ? WeChatWindowRole.DetachedChat
                         : WeChatWindowRole.Auxiliary;
-            return snapshot;
         }
 
         private static bool ContainsStableLabel(
@@ -685,28 +761,15 @@ namespace WeChatMessageNotifier
             string primary,
             string fallback)
         {
-            var text = root.FindAll(TreeScope.Descendants,
-                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text));
-            foreach (AutomationElement item in text)
-            {
-                try
-                {
-                    var name = item.Current.Name ?? string.Empty;
-                    if (string.Equals(name, primary, StringComparison.Ordinal) ||
-                        string.Equals(name, fallback, StringComparison.OrdinalIgnoreCase))
-                    {
-                        return true;
-                    }
-                }
-                catch (ElementNotAvailableException) { }
-            }
-            return false;
+            return root.FindFirst(TreeScope.Descendants, new AndCondition(
+                new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+                new OrCondition(new PropertyCondition(AutomationElement.NameProperty, primary),
+                    new PropertyCondition(AutomationElement.NameProperty, fallback)))) != null;
         }
 
         internal void LogWindowStructure()
         {
-            var processIds = new HashSet<uint>(Process.GetProcessesByName("Weixin").Select(
-                delegate(Process process) { return (uint)process.Id; }));
+            var processIds = GetWeChatProcessIds();
             NativeMethods.EnumWindows(delegate(IntPtr hWnd, IntPtr ignored)
             {
                 uint processId;
@@ -726,7 +789,7 @@ namespace WeChatMessageNotifier
                         " Bounds=" + snapshot.Bounds.Left + "," + snapshot.Bounds.Top + "," + snapshot.Bounds.Width + "x" + snapshot.Bounds.Height +
                         " Visible=" + snapshot.IsVisible + " Iconic=" + snapshot.IsIconic +
                         " Zoomed=" + snapshot.IsZoomed + " Cloaked=" + snapshot.IsCloaked +
-                        " SessionRows=" + snapshot.SessionRowCount + " HasNav=" + snapshot.HasNavigationStructure +
+                        " SessionRows=" + snapshot.SessionRowCount + " StableSessionIdentity=" + snapshot.HasStableSessionIdentity + " HasNav=" + snapshot.HasNavigationStructure +
                         " HasBack=" + snapshot.HasBackButton + " HasServiceMarker=" + snapshot.HasServiceAccountMarker +
                         " WindowRole=" + snapshot.Role + " PageKind=" + snapshot.PageKind);
                 }

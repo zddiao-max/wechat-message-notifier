@@ -21,7 +21,9 @@ public partial class App : Application
         try
         {
             var arguments = SettingsLaunchArguments.ParseCommandLine(args.Arguments);
-            activeWindow = arguments.IsTrayMenu
+            activeWindow = arguments.IsDiagnostics
+                ? new DiagnosticsWindow(arguments)
+                : arguments.IsTrayMenu
                 ? new TrayWindow(arguments)
                 : new SettingsWindow(arguments);
             activeWindow.Activate();

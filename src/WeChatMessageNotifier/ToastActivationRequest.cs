@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Text.RegularExpressions;
 
 namespace WeChatMessageNotifier
@@ -11,7 +11,7 @@ namespace WeChatMessageNotifier
         ServiceAccount
     }
 
-    internal sealed class ToastActivationRequest
+    [System.Serializable] internal sealed class ToastActivationRequest
     {
         internal ToastActivationRequest(
             string sessionKey,

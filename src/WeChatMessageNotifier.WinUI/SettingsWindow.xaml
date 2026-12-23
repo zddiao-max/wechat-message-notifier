@@ -27,12 +27,12 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <Grid x:Name="AppTitleBar" Grid.Row="0" Padding="28,18,28,18" ColumnSpacing="24">
+        <Grid x:Name="HeaderGrid" Grid.Row="0" Padding="28,18,28,18" ColumnSpacing="24" RowSpacing="12">
             <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
             </Grid.ColumnDefinitions>
-            <StackPanel Spacing="4">
+            <StackPanel x:Name="HeaderTextPanel" Spacing="4">
                 <TextBlock Text="微信消息提醒器" Style="{ThemeResource TitleTextBlockStyle}" />
                 <TextBlock Text="Windows 系统通知 · 本地规则与隐私设置"
                            Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
@@ -42,8 +42,7 @@
                      IsOpen="True"
                      IsClosable="False"
                      Severity="Success"
-                     Title="本地设置"
-                     Message="由提醒器自动同步" />
+                     Message="状态：等待首次扫描" />
         </Grid>
 
         <ScrollViewer Grid.Row="1"

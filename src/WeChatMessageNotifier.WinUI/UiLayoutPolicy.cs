@@ -14,6 +14,7 @@ internal static class UiLayoutPolicy
 {
     internal const double SettingsTwoColumnBreakpoint = 960;
     internal const double SettingsThreeColumnBreakpoint = 1320;
+    internal const double SettingsCompactHeaderBreakpoint = 720;
     internal const double TrayTwoColumnBreakpoint = 620;
     internal const double TrayThreeColumnBreakpoint = 980;
 
@@ -31,6 +32,11 @@ internal static class UiLayoutPolicy
             availableWidth,
             TrayTwoColumnBreakpoint,
             TrayThreeColumnBreakpoint);
+    }
+
+    internal static bool UseCompactSettingsHeader(double availableWidth)
+    {
+        return availableWidth < SettingsCompactHeaderBreakpoint;
     }
 
     private static ResponsiveLayoutMode Select(

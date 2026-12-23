@@ -34,8 +34,14 @@ namespace WeChatMessageNotifier
         private readonly List<TrackedToast> activeToasts =
             new List<TrackedToast>();
         private int nextTag;
+        private readonly bool registerWithWindows;
+        private bool registrationComplete;
+        private DateTime lastInitialization;
+        private DeliveryResult initializationFailure;
+        internal string ServiceState { get; private set; }
+
         private bool available;
-        private bool disposed;
+        private volatile bool disposed;
         private string lastTagForTest;
         private string lastGroupForTest;
         private string lastTitleForTest;
@@ -58,19 +64,26 @@ namespace WeChatMessageNotifier
             this.activateWeChat = activateWeChat;
             this.logger = logger;
             this.emitNativeToast = emitNativeToast;
+            this.registerWithWindows = registerWithWindows;
             uiContext = SynchronizationContext.Current;
 
+            Initialize();
+        }
+
+        private void Initialize()
+        {
+            lastInitialization = DateTime.UtcNow;
             try
             {
-                if (registerWithWindows)
+                if (registerWithWindows && !registrationComplete)
                 {
-                    NativeMethods.SetCurrentProcessExplicitAppUserModelID(
-                        AppUserModelId);
+                    Marshal.ThrowExceptionForHR(NativeMethods.SetCurrentProcessExplicitAppUserModelID(AppUserModelId));
                     var shortcutIconPath = ResolveNotifierIconSourcePath();
                     var toastLogoSourcePath = ResolveNotifierToastLogoSourcePath();
                     toastLogoPath = PrepareToastLogo(toastLogoSourcePath);
                     EnsureStartMenuShortcut(shortcutIconPath);
                     EnsureProtocolRegistration();
+                    registrationComplete = true;
                     logger.Info(
                         "Windows toast icon initialized. HasNotifierIconSource=" +
                         (!string.IsNullOrWhiteSpace(shortcutIconPath) &&
@@ -84,11 +97,15 @@ namespace WeChatMessageNotifier
                             : "BundledAsset"));
                 }
                 available = true;
+                initializationFailure = null;
+                ServiceState = "Ready_BannerUnconfirmed";
                 logger.Info("Windows notification center integration initialized.");
             }
             catch (Exception exception)
             {
                 available = false;
+                ServiceState = "InitializationFailed";
+                initializationFailure = DeliveryResult.FromException(exception);
                 logger.Error("Windows notification center initialization failed", exception);
             }
         }
@@ -112,10 +129,10 @@ namespace WeChatMessageNotifier
                 title,
                 message,
                 suppressPopup,
-                null);
+                null, null).Status == DeliveryStatus.Submitted;
         }
 
-        internal int ShowMessage(
+        internal DeliveryResult ShowMessage(
             string sessionKey,
             ChatSessionKind sessionKind,
             string title,
@@ -123,36 +140,33 @@ namespace WeChatMessageNotifier
             bool privacyMode,
             bool suppressPopup)
         {
-            if (string.IsNullOrWhiteSpace(sessionKey))
-            {
-                sessionKey = title;
-            }
-
-            NotificationState state;
-            if (!states.TryGetValue(sessionKey, out state))
-            {
-                state = new NotificationState(BuildTag(sessionKey));
-                states.Add(sessionKey, state);
-            }
-            state.Update();
-
-            var displayedTitle = state.MessageCount > 1
-                ? title + "\uFF08" + state.MessageCount + "\u6761\u65B0\u6D88\u606F\uFF09"
-                : title;
-            var displayedMessage = FormatMessageBody(
-                latestPreview,
-                state.MessageCount,
-                privacyMode);
-            ShowToast(
-                state.Tag,
-                displayedTitle,
-                displayedMessage,
-                suppressPopup,
-                ToastActivationRequest.FromSession(sessionKey, sessionKind));
-            return state.MessageCount;
+            return ShowMessage(sessionKey, sessionKind, title, latestPreview, privacyMode, suppressPopup, null, null);
         }
 
-        internal int ShowMessage(
+        internal DeliveryResult ShowMessage(string sessionKey, ChatSessionKind sessionKind, string title,
+            string latestPreview, bool privacyMode, bool suppressPopup, int? messageCount, Action<DeliveryResult> failed)
+        {
+            sessionKey = string.IsNullOrWhiteSpace(sessionKey) ? title : sessionKey;
+            var tag = BuildTag(sessionKey);
+            var result = ShowToast(tag, title, FormatMessageBody(latestPreview, messageCount, privacyMode), suppressPopup,
+                ToastActivationRequest.FromSession(sessionKey, sessionKind), failed);
+            if (result.Status == DeliveryStatus.Submitted)
+            {
+                states[sessionKey] = new NotificationState(tag) { MessageCount = messageCount ?? 0, Updated = DateTime.UtcNow };
+                foreach (var key in new List<string>(states.Keys))
+                    if (DateTime.UtcNow - states[key].Updated > TimeSpan.FromMinutes(30)) states.Remove(key);
+                while (states.Count > 256)
+                {
+                    string oldest = null;
+                    foreach (var entry in states)
+                        if (oldest == null || entry.Value.Updated < states[oldest].Updated) oldest = entry.Key;
+                    states.Remove(oldest);
+                }
+            }
+            return result;
+        }
+
+        internal DeliveryResult ShowMessage(
             string sessionKey,
             string title,
             string latestPreview,
@@ -276,121 +290,83 @@ namespace WeChatMessageNotifier
             return ResolveNotifierIconSourcePath();
         }
 
-        private bool ShowToast(
-            string tag,
-            string title,
-            string message,
-            bool suppressPopup,
-            ToastActivationRequest activationRequest)
+        internal string RefreshServiceState()
         {
-            if (!available || disposed)
-            {
-                return false;
-            }
+            if (disposed) return ServiceState = "Disposed";
+            if (!emitNativeToast) return ServiceState = "TestTransport";
+            if (!available && DateTime.UtcNow - lastInitialization >= TimeSpan.FromSeconds(1)) Initialize();
+            if (!available) return ServiceState;
+            try { ServiceState = ToastNotificationManager.CreateToastNotifier(AppUserModelId).Setting.ToString() + "_BannerUnconfirmed"; }
+            catch (Exception error) { ServiceState = "Unavailable_" + error.GetType().Name; }
+            return ServiceState;
+        }
 
+        private DeliveryResult ShowToast(string tag, string title, string message, bool suppressPopup,
+            ToastActivationRequest activationRequest, Action<DeliveryResult> failed)
+        {
+            if (disposed) return DeliveryResult.Of(DeliveryStatus.PermanentFailure);
+            if (!available && DateTime.UtcNow - lastInitialization >= TimeSpan.FromSeconds(1)) Initialize();
+            if (!available) return initializationFailure ?? DeliveryResult.Of(DeliveryStatus.TransientFailure);
+            TrackedToast tracked = null;
             try
             {
-                lastTagForTest = tag;
-                lastGroupForTest = "wechat";
-                lastTitleForTest = title;
-                lastMessageForTest = message;
-                lastSuppressPopupForTest = suppressPopup;
-                showCountForTest++;
-
-                if (!emitNativeToast)
-                {
-                    return true;
-                }
-
-                var xml = ToastNotificationManager.GetTemplateContent(
-                    ToastTemplateType.ToastText02);
+                lastTagForTest = tag; lastGroupForTest = "wechat";
+                lastTitleForTest = title; lastMessageForTest = message;
+                lastSuppressPopupForTest = suppressPopup; showCountForTest++;
+                if (!emitNativeToast) return DeliveryResult.Of(DeliveryStatus.Submitted);
+                var notifier = ToastNotificationManager.CreateToastNotifier(AppUserModelId);
+                var setting = notifier.Setting;
+                ServiceState = setting.ToString() + "_BannerUnconfirmed";
+                if (setting != NotificationSetting.Enabled)
+                    return DeliveryResult.Of(DeliveryStatus.SystemRestricted);
+                var xml = ToastNotificationManager.GetTemplateContent(ToastTemplateType.ToastText02);
                 var textNodes = xml.GetElementsByTagName("text");
                 textNodes[0].AppendChild(xml.CreateTextNode(title));
                 textNodes[1].AppendChild(xml.CreateTextNode(message));
                 TryAddAppLogoOverride(xml, toastLogoPath);
-                xml.DocumentElement.SetAttribute(
-                    "launch",
-                    BuildProtocolUri(activationRequest));
+                xml.DocumentElement.SetAttribute("launch", BuildProtocolUri(activationRequest));
                 xml.DocumentElement.SetAttribute("activationType", "protocol");
-
-                var history = ToastNotificationManager.History.GetHistory(
-                    AppUserModelId);
-                if (history.Count == 0)
-                {
-                    nextTag = 0;
-                    ClearTrackedToasts();
-                }
-                nextTag++;
-
                 var toast = new ToastNotification(xml)
+                { SuppressPopup = suppressPopup, Group = "wechat", Tag = tag, ExpirationTime = DateTimeOffset.Now.AddMinutes(2) };
+                Windows.Foundation.TypedEventHandler<ToastNotification, object> activatedHandler = delegate
+                { Activate(activationRequest); Release(toast); };
+                Windows.Foundation.TypedEventHandler<ToastNotification, ToastDismissedEventArgs> dismissedHandler = delegate
+                { Release(toast); };
+                Windows.Foundation.TypedEventHandler<ToastNotification, ToastFailedEventArgs> failedHandler = delegate(ToastNotification sender, ToastFailedEventArgs args)
                 {
-                    SuppressPopup = suppressPopup,
-                    Group = "wechat",
-                    Tag = tag
+                    var result = DeliveryResult.FromException(args.ErrorCode);
+                    try
+                    {
+                        // A user/policy change wins over any temporary HRESULT.
+                        if (notifier.Setting != NotificationSetting.Enabled) result = DeliveryResult.Of(DeliveryStatus.SystemRestricted);
+                    }
+                    catch { }
+                    if (!disposed && failed != null) failed(result);
+                    Release(toast);
                 };
-                Windows.Foundation.TypedEventHandler<ToastNotification, object>
-                    activatedHandler = null;
-                Windows.Foundation.TypedEventHandler<
-                    ToastNotification,
-                    ToastDismissedEventArgs> dismissedHandler = null;
-                Windows.Foundation.TypedEventHandler<
-                    ToastNotification,
-                    ToastFailedEventArgs> failedHandler = null;
-
-                activatedHandler =
-                    new Windows.Foundation.TypedEventHandler<ToastNotification, object>(
-                    delegate
-                    {
-                        Activate(activationRequest);
-                        Release(toast);
-                    });
-                dismissedHandler =
-                    new Windows.Foundation.TypedEventHandler<
-                        ToastNotification,
-                        ToastDismissedEventArgs>(
-                    delegate { Release(toast); });
-                failedHandler =
-                    new Windows.Foundation.TypedEventHandler<
-                        ToastNotification,
-                        ToastFailedEventArgs>(
-                    delegate
-                    {
-                        logger.Info(
-                            "Windows toast failed. Notification may be blocked by Windows notification settings, focus assist, or system policy.");
-                        Release(toast);
-                    });
-
-                toast.Activated += activatedHandler;
-                toast.Dismissed += dismissedHandler;
-                toast.Failed += failedHandler;
-
-                activeToasts.Add(
-                    new TrackedToast(
-                        toast,
-                        activatedHandler,
-                        dismissedHandler,
-                        failedHandler));
-                if (activeToasts.Count > 100)
-                {
-                    ReleaseTracked(activeToasts[0]);
-                }
-                ToastNotificationManager
-                    .CreateToastNotifier(AppUserModelId)
-                    .Show(toast);
-                logger.Info(
-                    "Notification center entry added. PopupSuppressed=" +
-                    suppressPopup +
-                    " Tag=" + tag +
-                    " Group=wechat" +
-                    " TitleLength=" + title.Length +
-                    " MessageLength=" + message.Length);
-                return true;
+                tracked = new TrackedToast(toast, activatedHandler, dismissedHandler, failedHandler);
+                toast.Activated += activatedHandler; toast.Dismissed += dismissedHandler; toast.Failed += failedHandler;
+                PruneTrackedToasts();
+                activeToasts.Add(tracked);
+                if (activeToasts.Count > 128) ReleaseTracked(activeToasts[0]);
+                notifier.Show(toast);
+                return DeliveryResult.Of(DeliveryStatus.Submitted);
             }
-            catch (Exception exception)
+            catch (Exception error)
             {
-                logger.Error("Could not add notification center entry", exception);
-                return false;
+                if (tracked != null) ReleaseTracked(tracked);
+                var result = DeliveryResult.FromException(error);
+                ServiceState = result.Status + "_" + result.ErrorCode.ToString("X8");
+                if (result.Status == DeliveryStatus.TransientFailure) { available = false; initializationFailure = result; }
+                logger.Info("ToastSubmission=" + result.Status + " Code=" + result.ErrorCode.ToString("X8"));
+                return result;
             }
+        }
+
+        internal void PruneTrackedToasts()
+        {
+            foreach (var item in activeToasts.ToArray())
+                if (DateTime.UtcNow - item.Created >= TimeSpan.FromMinutes(2)) ReleaseTracked(item);
         }
 
         private void Activate(ToastActivationRequest activationRequest)
@@ -411,21 +387,12 @@ namespace WeChatMessageNotifier
             }
         }
 
-        private static string FormatMessageBody(
-            string latestPreview,
-            int messageCount,
-            bool privacyMode)
+        private static string FormatMessageBody(string latestPreview, int? messageCount, bool privacyMode)
         {
-            if (privacyMode)
-            {
-                return messageCount > 1
-                    ? "\u6536\u5230 " + messageCount + " \u6761\u65B0\u6D88\u606F"
-                    : "\u6536\u5230\u4E00\u6761\u65B0\u6D88\u606F";
-            }
-
-            return messageCount > 1
-                ? "\u6536\u5230 " + messageCount + " \u6761\u65B0\u6D88\u606F\uFF1A" + latestPreview
-                : latestPreview;
+            // Count only this observation's explicit unread delta. Never sum
+            // process-lifetime totals or increment a counter on a retry.
+            var prefix = messageCount.HasValue ? "收到 " + messageCount.Value + " 条新消息" : "收到新消息";
+            return privacyMode ? prefix : messageCount.GetValueOrDefault() > 1 ? prefix + "：" + latestPreview : latestPreview;
         }
 
         private static string BuildProtocolUri(ToastActivationRequest activationRequest)
@@ -537,7 +504,7 @@ namespace WeChatMessageNotifier
                     var directory = Path.Combine(
                         Environment.GetFolderPath(
                             Environment.SpecialFolder.LocalApplicationData),
-                        "WeChatMessageNotifier");
+                        "WeChatMessageNotifierV4");
                     Directory.CreateDirectory(directory);
                     iconPath = Path.Combine(directory, "notifier-toast-icon.png");
                     using (var bitmap = icon.ToBitmap())
@@ -558,7 +525,7 @@ namespace WeChatMessageNotifier
             return Path.Combine(
                 Environment.GetFolderPath(
                     Environment.SpecialFolder.LocalApplicationData),
-                "WeChatMessageNotifier",
+                "WeChatMessageNotifierV4",
                 "notifier-toast-icon.png");
         }
 
@@ -671,28 +638,35 @@ namespace WeChatMessageNotifier
             var shellLinkObject = Activator.CreateInstance(
                 Type.GetTypeFromCLSID(
                     new Guid("00021401-0000-0000-C000-000000000046")));
-            var shellLink = (IShellLinkW)shellLinkObject;
-            shellLink.SetPath(executablePath);
-            shellLink.SetWorkingDirectory(Path.GetDirectoryName(executablePath));
-            shellLink.SetDescription("Windows 微信消息提醒器");
-            shellLink.SetIconLocation(shortcutIconPath, 0);
-
-            var propertyStore = (IPropertyStore)shellLinkObject;
-            var appIdKey = new PropertyKey(
-                new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
-                5);
-            var appIdValue = PropVariant.FromString(AppUserModelId);
             try
             {
-                propertyStore.SetValue(ref appIdKey, ref appIdValue);
-                propertyStore.Commit();
+                var shellLink = (IShellLinkW)shellLinkObject;
+                shellLink.SetPath(executablePath);
+                shellLink.SetWorkingDirectory(Path.GetDirectoryName(executablePath));
+                shellLink.SetDescription("Windows 微信消息提醒器");
+                shellLink.SetIconLocation(shortcutIconPath, 0);
+
+                var propertyStore = (IPropertyStore)shellLinkObject;
+                var appIdKey = new PropertyKey(
+                    new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),
+                    5);
+                var appIdValue = PropVariant.FromString(AppUserModelId);
+                try
+                {
+                    propertyStore.SetValue(ref appIdKey, ref appIdValue);
+                    propertyStore.Commit();
+                }
+                finally
+                {
+                    appIdValue.Clear();
+                }
+
+                ((IPersistFile)shellLinkObject).Save(shortcutPath, true);
             }
             finally
             {
-                appIdValue.Clear();
+                if (Marshal.IsComObject(shellLinkObject)) Marshal.FinalReleaseComObject(shellLinkObject);
             }
-
-            ((IPersistFile)shellLinkObject).Save(shortcutPath, true);
         }
 
         private static void EnsureProtocolRegistration()
@@ -838,6 +812,7 @@ namespace WeChatMessageNotifier
             }
 
             internal ToastNotification Toast { get; private set; }
+            internal DateTime Created = DateTime.UtcNow;
 
             internal void Detach()
             {
@@ -875,12 +850,8 @@ namespace WeChatMessageNotifier
 
             internal string Tag { get; private set; }
 
-            internal int MessageCount { get; private set; }
-
-            internal void Update()
-            {
-                MessageCount++;
-            }
+            internal int MessageCount;
+            internal DateTime Updated;
         }
     }
 }

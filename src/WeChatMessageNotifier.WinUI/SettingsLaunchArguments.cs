@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 
@@ -8,16 +8,18 @@ internal sealed class SettingsLaunchArguments
 {
     internal string SettingsPath { get; private init; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "WeChatMessageNotifier",
+        "WeChatMessageNotifierV4",
         "settings.json");
 
     internal string MonitoringState { get; private init; } = "状态：由本地提醒器管理";
 
     internal bool IsTrayMenu { get; private init; }
+    internal bool IsDiagnostics { get; private init; }
+    internal string DiagnosticsPath { get; private init; } = string.Empty;
 
     internal string CommandPath { get; private init; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "WeChatMessageNotifier",
+        "WeChatMessageNotifierV4",
         "ui-command.txt");
 
     internal int X { get; private init; }
@@ -64,6 +66,8 @@ internal sealed class SettingsLaunchArguments
                 ? new SettingsLaunchArguments().MonitoringState
                 : monitoringState,
             IsTrayMenu = HasFlag(values, "--tray"),
+            IsDiagnostics = HasFlag(values, "--diagnostics"),
+            DiagnosticsPath = GetValue(values, "--diagnostics-path") ?? string.Empty,
             CommandPath = string.IsNullOrWhiteSpace(commandPath)
                 ? new SettingsLaunchArguments().CommandPath
                 : commandPath,

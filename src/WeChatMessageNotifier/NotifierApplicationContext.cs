@@ -6,6 +6,9 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Windows.Forms;
+using Microsoft.Win32;
+using System.Threading;
+using Timer = System.Windows.Forms.Timer;
 using EventWaitHandle = System.Threading.EventWaitHandle;
 
 namespace WeChatMessageNotifier
@@ -16,6 +19,11 @@ namespace WeChatMessageNotifier
             "ms-settings:easeofaccess-visualeffects";
         internal const int ActivePollIntervalMilliseconds = 1500;
         internal const int IdlePollIntervalMilliseconds = 5000;
+        // The local command file is only written by the short-lived WinUI tray
+        // menu. Keep command execution responsive while that menu is visible,
+        // then reduce idle file-system polling substantially.
+        internal const int ActiveUiCommandIntervalMilliseconds = 250;
+        internal const int IdleUiCommandIntervalMilliseconds = 1500;
 
         // NotifyIcon has no ContextMenuStrip on the production path. Right
         // clicks are routed to the WinUI 3 tray surface, which owns its
@@ -35,10 +43,21 @@ namespace WeChatMessageNotifier
             get { return true; }
         }
 
-        // The tray application owns all timers and UI objects on one STA thread,
-        // avoiding cross-thread access to WinForms and UI Automation objects.
+        // The tray STA owns UI and delivery; a dedicated MTA owns UIA.
         private readonly Logger logger;
-        private readonly WeChatMonitor monitor;
+        private readonly MonitorWorker monitor;
+        private readonly RuntimeDiagnostics diagnostics = new RuntimeDiagnostics();
+        private readonly MonotonicClock clock = new MonotonicClock();
+        private readonly NotificationDeliveryQueue delivery;
+        private readonly Timer deliveryTimer;
+        private readonly SynchronizationContext uiContext;
+        private readonly Availability availability = new Availability();
+        private MonitorScan lastScan = new MonitorScan { State = ScanState.Waiting };
+        private bool sessionLocked, powerSuspended, exiting;
+        private Process diagnosticUiProcess;
+        private readonly string diagnosticPath;
+        private DateTime lastDiagnosticWrite, lastServiceCheck;
+
         private readonly WindowsNotificationCenter notificationCenter;
         private readonly NotifyIcon trayIcon;
         private readonly Timer pollTimer;
@@ -69,13 +88,33 @@ namespace WeChatMessageNotifier
                 Path.GetDirectoryName(settingsStore.Path),
                 "ui-command.txt");
             notificationFilters = settingsStore.Load();
-            // Persist the active schema once so legacy popup/motion fields and
-            // retired type switches disappear without touching hash-only rules.
-            settingsStore.Save(notificationFilters);
-            monitor = new WeChatMonitor(logger);
+            // Loading the monitor never rewrites the user's configuration.
+            uiContext = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+            SynchronizationContext.SetSynchronizationContext(uiContext);
+            monitor = new MonitorWorker(logger, uiContext);
+            diagnosticPath = Path.Combine(Path.GetDirectoryName(settingsStore.Path), "runtime-diagnostics.txt");
             notificationCenter = new WindowsNotificationCenter(
                 HandleToastActivation,
                 logger);
+            delivery = new NotificationDeliveryQueue(
+                delegate(ChatSession session, Action<DeliveryResult> failed)
+                {
+                    return notificationCenter.ShowMessage(session.SessionKey, session.Kind, Limit(session.Contact, 80),
+                        Limit(session.Preview, 180), privacyMode, false, session.NewMessageCount, failed);
+                }, delegate(ChatSession session) { return EvaluateNotification(notificationFilters, session).ShouldDeliver; }, diagnostics);
+            deliveryTimer = new Timer { Interval = 250 };
+            deliveryTimer.Tick += delegate
+            {
+                delivery.Drain(clock.UtcNow, paused || sessionLocked || powerSuspended);
+                notificationCenter.PruneTrackedToasts();
+                if (DateTime.UtcNow - lastServiceCheck >= TimeSpan.FromSeconds(30))
+                { lastServiceCheck = DateTime.UtcNow; notificationCenter.RefreshServiceState(); }
+                RefreshDiagnostics();
+                diagnostics.Summarize(logger);
+            };
+            deliveryTimer.Start();
+            SystemEvents.SessionSwitch += OnSessionSwitch;
+            SystemEvents.PowerModeChanged += OnPowerModeChanged;
             pendingActivationRequest =
                 Program.ExtractToastActivationRequest(args) ??
                 Program.ReadActivationPayload();
@@ -93,7 +132,7 @@ namespace WeChatMessageNotifier
             trayIcon = new NotifyIcon
             {
                 Icon = trayVisualIcon = LoadTrayIcon(),
-                Text = "微信消息提醒器",
+                Text = "微信消息提醒器 V4.0",
                 Visible = true
             };
             trayIcon.MouseUp += delegate(object sender, MouseEventArgs eventArgs)
@@ -108,7 +147,7 @@ namespace WeChatMessageNotifier
                 OpenSettingsWindow();
             };
 
-            uiCommandTimer = new Timer { Interval = 300 };
+            uiCommandTimer = new Timer { Interval = IdleUiCommandIntervalMilliseconds };
             uiCommandTimer.Tick += delegate { ProcessWinUiCommand(); };
             uiCommandTimer.Start();
 
@@ -162,6 +201,7 @@ namespace WeChatMessageNotifier
                     return;
                 }
 
+                if (settingsUiProcess != null) settingsUiProcess.Dispose();
                 settingsUiProcess = Process.Start(new ProcessStartInfo
                 {
                     FileName = settingsUiPath,
@@ -214,6 +254,7 @@ namespace WeChatMessageNotifier
                     Math.Min(cursorPosition.X, workingArea.Right));
                 var bottom = Math.Max(workingArea.Top + menuHeight,
                     Math.Min(cursorPosition.Y, workingArea.Bottom));
+                if (trayUiProcess != null) trayUiProcess.Dispose();
                 trayUiProcess = Process.Start(new ProcessStartInfo
                 {
                     FileName = uiPath,
@@ -225,6 +266,7 @@ namespace WeChatMessageNotifier
                     WorkingDirectory = Path.GetDirectoryName(uiPath),
                     UseShellExecute = false
                 });
+                SetUiCommandPollingMode(true);
             }
             catch (Exception exception)
             {
@@ -288,12 +330,20 @@ namespace WeChatMessageNotifier
             string command = null;
             try
             {
+                if (trayUiProcess != null && trayUiProcess.HasExited)
+                {
+                    trayUiProcess.Dispose();
+                    trayUiProcess = null;
+                    SetUiCommandPollingMode(false);
+                }
+
                 if (!File.Exists(trayCommandPath))
                 {
                     return;
                 }
                 command = File.ReadAllText(trayCommandPath).Trim();
                 File.Delete(trayCommandPath);
+                SetUiCommandPollingMode(false);
             }
             catch (Exception exception)
             {
@@ -311,7 +361,10 @@ namespace WeChatMessageNotifier
                     case "send-test": SendTestNotification(); break;
                     case "open-notification-duration": OpenWindowsNotificationDurationSettings(); break;
                     case "toggle-diagnostic-next": ToggleDiagnosticNext(); break;
-                    case "log-wechat-windows": monitor.LogWindowStructure(); break;
+                    case "log-wechat-windows": monitor.LogStructure(); break;
+                    case "open-diagnostics": OpenDiagnostics(); break;
+                    case "enable-detailed-diagnostics": diagnostics.SetDetailed(true); WriteDiagnostics(); break;
+                    case "disable-detailed-diagnostics": diagnostics.SetDetailed(false); WriteDiagnostics(); break;
                     case "open-settings-file": OpenSettingsFile(); break;
                     case "open-log": OpenLogFile(); break;
                     case "exit": Exit(); break;
@@ -329,13 +382,23 @@ namespace WeChatMessageNotifier
         {
             paused = !paused;
             trayIcon.Text = paused ? "微信消息提醒器（已暂停）" : "微信消息提醒器";
+            UpdateMonitoringState();
         }
 
         private static Icon LoadTrayIcon()
         {
             try
             {
-                var source = WindowsNotificationCenter.ResolveNotifierIconSourcePathForTest();
+                // The 16/20px notification-area slot benefits from a tighter
+                // composition than the full application/shortcut icon. The
+                // tray-only ICO keeps the supplied branding, but removes the
+                // generous artboard margin that made it look undersized.
+                var trayAsset = Path.Combine(
+                    AppDomain.CurrentDomain.BaseDirectory,
+                    "WeChatMessageNotifier.Tray.ico");
+                var source = File.Exists(trayAsset)
+                    ? trayAsset
+                    : WindowsNotificationCenter.ResolveNotifierIconSourcePathForTest();
                 if (!string.IsNullOrWhiteSpace(source) && File.Exists(source))
                 {
                     using (var icon = new Icon(source))
@@ -352,6 +415,22 @@ namespace WeChatMessageNotifier
             return (Icon)SystemIcons.Information.Clone();
         }
 
+        private void SetUiCommandPollingMode(bool trayMenuOpen)
+        {
+            var interval = SelectUiCommandInterval(trayMenuOpen);
+            if (uiCommandTimer.Interval != interval)
+            {
+                uiCommandTimer.Interval = interval;
+            }
+        }
+
+        internal static int SelectUiCommandInterval(bool trayMenuOpen)
+        {
+            return trayMenuOpen
+                ? ActiveUiCommandIntervalMilliseconds
+                : IdleUiCommandIntervalMilliseconds;
+        }
+
         private void TogglePrivacy()
         {
             privacyMode = !privacyMode;
@@ -366,112 +445,130 @@ namespace WeChatMessageNotifier
 
         private void SendTestNotification()
         {
-            notificationCenter.Show(
+            var submitted = notificationCenter.Show(
                 "微信消息提醒器",
-                "测试成功：Windows 系统通知工作正常。",
+                "通知测试：系统接受提交不代表横幅已经显示。",
                 false);
+            logger.Info("TestNotification Submitted=" + submitted + " BannerConfirmed=false");
         }
 
         private void OpenSettingsFile()
         {
-            settingsStore.Save(notificationFilters);
-            Process.Start("notepad.exe", "\"" + settingsStore.Path + "\"");
+            if (!File.Exists(settingsStore.Path)) settingsStore.Save(notificationFilters);
+            using (var process = Process.Start("notepad.exe", "\"" + settingsStore.Path + "\"")) { }
         }
 
         private void OpenLogFile()
         {
-            Process.Start("explorer.exe", "/select,\"" + logger.Path + "\"");
+            using (var process = Process.Start("explorer.exe", "/select,\"" + logger.Path + "\"")) { }
         }
 
         private void Poll(object sender, EventArgs eventArgs)
         {
-            if (paused)
-            {
-                return;
-            }
-
             settingsStore.ReloadIfChanged(notificationFilters);
-            if (privacyMode != notificationFilters.PrivacyMode)
-            {
-                privacyMode = notificationFilters.PrivacyMode;
+            privacyMode = notificationFilters.PrivacyMode;
+            if (!paused && !sessionLocked && !powerSuspended) monitor.RequestScan(OnScan);
+        }
+
+        private void OnScan(MonitorScan scan)
+        {
+            if (exiting || paused || sessionLocked || powerSuspended) return;
+            if (lastScan.State != scan.State) logger.Info("V4 reader state=" + scan.State + " rows=" + scan.SessionCount);
+            lastScan = scan;
+            trayIcon.Text = scan.SessionCount>0 ? "微信消息提醒器 V4.0 · 监控中" :
+                scan.State==ScanState.NotRunning ? "微信消息提醒器 V4.0 · 等待微信启动" : "微信消息提醒器 V4.0 · 等待会话列表";
+            if(availability.Observe(scan,clock.UtcNow)){
+                var submitted=notificationCenter.Show("微信消息提醒器 · 暂时无法监控",
+                    "请从托盘打开微信并回到消息列表，可最小化到任务栏。程序会自动重连。",false);
+                logger.Info("Reader unavailable warning submitted="+submitted);
             }
-            var changes = monitor.Poll();
+            diagnostics.RecordScan(scan);
             UpdateMonitoringState();
-            if (changes.Count == 0)
+            foreach (var session in scan.Changes)
             {
-                return;
-            }
-
-            // Avoid repeating a message the user can already see in WeChat.
-            if (suppressWhenWeChatForeground && monitor.IsWeChatForeground())
-            {
-                logger.Info("Suppressed " + changes.Count + " notification(s) while WeChat was foreground.");
-                return;
-            }
-
-            foreach (var session in changes)
-            {
-                var decision = EvaluateNotification(
-                    notificationFilters,
-                    session);
+                var decision = EvaluateNotification(notificationFilters, session);
                 session.Kind = decision.ResolvedKind;
-                if (diagnosticNext)
+                if (diagnosticNext) { LogCandidateDiagnostic(session, decision); diagnosticNext = false; }
+                if (!decision.ShouldDeliver || suppressWhenWeChatForeground && scan.Foreground)
                 {
-                    LogCandidateDiagnostic(
-                        session,
-                        decision);
-                    diagnosticNext = false;
-                }
-
-                if (!decision.ShouldDeliver)
-                {
-                    logger.Info(
-                        "Notification filtered. ContactHash=" +
-                        session.ContactHash +
-                        " DetectedKind=" +
-                        session.DetectedKind +
-                        " ResolvedKind=" +
-                        session.Kind +
-                        " Reason=" +
-                        decision.Reason +
-                        " Count=1");
+                    diagnostics.Count("Filtered", 1);
+                    diagnostics.Trace(session.EventId, "Filtered_" + decision.Reason);
                     continue;
                 }
-
-                var preview = Limit(session.Preview, 180);
-                var title = Limit(session.Contact, 80);
-                var contactMessageCount = notificationCenter.ShowMessage(
-                    session.SessionKey,
-                    session.Kind,
-                    title,
-                    preview,
-                    privacyMode,
-                    false);
-                logger.Info(
-                    "Notification shown. ContactLength=" + session.Contact.Length +
-                    " PreviewLength=" + session.Preview.Length +
-                    " ContactMessageCount=" + contactMessageCount);
+                diagnostics.Trace(session.EventId, "Allowed_" + decision.Reason);
+                delivery.Enqueue(session, clock.UtcNow);
             }
+            // The queue owns accepted messages even after a later detector scan
+            // changes its baseline. It can retry without another WeChat event.
+            delivery.Drain(clock.UtcNow, paused || sessionLocked || powerSuspended);
+            scan.Changes = new ChatSession[0];
         }
 
         private void UpdateMonitoringState()
         {
-            if (monitor.MainWindow == IntPtr.Zero)
+            monitoringState = "状态：" + (paused ? "已暂停" : sessionLocked || powerSuspended ? "等待解锁或恢复" :
+                lastScan.Connected ? "已连接微信 · 可读取 " + lastScan.SessionCount + " 个会话 · " + lastScan.State : "未连接微信 · " + lastScan.State);
+            pollTimer.Interval = SelectPollInterval(lastScan.Connected, lastScan.SessionCount);
+        }
+
+        private void OnSessionSwitch(object sender, SessionSwitchEventArgs args)
+        {
+            uiContext.Post(delegate
             {
-                monitoringState = "状态：未检测到微信";
-            }
-            else if (monitor.LastSessionCount <= 0)
+                if (exiting) return;
+                if (args.Reason == SessionSwitchReason.SessionLock) sessionLocked = true;
+                if (args.Reason == SessionSwitchReason.SessionUnlock) { sessionLocked = false; monitor.Reconnect(); }
+                UpdateMonitoringState();
+            }, null);
+        }
+
+        private void OnPowerModeChanged(object sender, PowerModeChangedEventArgs args)
+        {
+            uiContext.Post(delegate
             {
-                monitoringState = "状态：已连接微信，未读取会话列表";
-            }
-            else
+                if (exiting) return;
+                if (args.Mode == PowerModes.Suspend) powerSuspended = true;
+                if (args.Mode == PowerModes.Resume) { powerSuspended = false; monitor.Reconnect(); }
+                UpdateMonitoringState();
+            }, null);
+        }
+
+        private void OpenDiagnostics()
+        {
+            if (diagnosticUiProcess != null && !diagnosticUiProcess.HasExited)
+            { NativeMethods.SetForegroundWindow(diagnosticUiProcess.MainWindowHandle); return; }
+            if (diagnosticUiProcess != null) diagnosticUiProcess.Dispose();
+            WriteDiagnostics();
+            var path = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "SettingsUi", "WeChatMessageNotifier.WinUI.exe");
+            diagnosticUiProcess = Process.Start(new ProcessStartInfo
             {
-                monitoringState = "状态：已连接微信 · " +
-                    monitor.LastSessionCount + " 个会话";
+                FileName = path, Arguments = "--diagnostics --diagnostics-path " + QuoteArgument(diagnosticPath) +
+                    " --command-path " + QuoteArgument(trayCommandPath),
+                WorkingDirectory = Path.GetDirectoryName(path), UseShellExecute = false
+            });
+        }
+
+        private void RefreshDiagnostics()
+        {
+            if (diagnosticUiProcess == null) return;
+            if (diagnosticUiProcess.HasExited)
+            {
+                diagnosticUiProcess.Dispose(); diagnosticUiProcess = null;
+                try { File.Delete(diagnosticPath); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                return;
             }
-            pollTimer.Interval = SelectPollInterval(
-                monitor.MainWindow != IntPtr.Zero,
-                monitor.LastSessionCount);
+            if (DateTime.UtcNow - lastDiagnosticWrite >= TimeSpan.FromSeconds(5)) WriteDiagnostics();
+        }
+
+        private void WriteDiagnostics()
+        {
+            try
+            {
+                File.WriteAllText(diagnosticPath, monitoringState + Environment.NewLine + diagnostics.Snapshot(notificationCenter.ServiceState));
+                lastDiagnosticWrite = DateTime.UtcNow;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
 
         internal static int SelectPollInterval(
@@ -485,23 +582,21 @@ namespace WeChatMessageNotifier
 
         private void HandleToastActivation(ToastActivationRequest request)
         {
-            if (request == null || string.IsNullOrWhiteSpace(request.SessionKey))
+            monitor.Activate(request, delegate(bool success)
             {
-                monitor.ActivateWeChat(request);
-                return;
-            }
-
-            // Clear only after UIA confirms that WeChat selected the intended
-            // conversation. Failed navigation must leave the notification in
-            // place rather than making unread messages disappear.
-            if (monitor.ActivateWeChat(request))
-            {
-                notificationCenter.ClearSession(request.SessionKey);
-            }
+                if (success && request != null && !string.IsNullOrWhiteSpace(request.SessionKey))
+                { notificationCenter.ClearSession(request.SessionKey); delivery.ClearSession(request.SessionKey); }
+            });
         }
 
         private void Exit()
         {
+            exiting = true;
+            SystemEvents.SessionSwitch -= OnSessionSwitch;
+            SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+            deliveryTimer.Stop(); deliveryTimer.Dispose();
+            delivery.Dispose(); monitor.Dispose();
+            if (diagnosticUiProcess != null) diagnosticUiProcess.Dispose();
             pollTimer.Stop();
             activationTimer.Stop();
             uiCommandTimer.Stop();
@@ -583,6 +678,17 @@ namespace WeChatMessageNotifier
                 session.DetectedKind);
             decision.NotificationOverride = settings.ResolveNotificationOverride(
                 session.ContactHash);
+
+            // "Folded Chats" is WeChat's aggregate system row. Its changing
+            // preview must never be sent as if it belonged to one contact.
+            // The change detector has already refreshed its baseline before
+            // this policy runs, so this cannot replay old notifications later.
+            if (session.IsFoldedChatContainer)
+            {
+                decision.DefaultPolicy = "FoldedChatsAlwaysBlocked";
+                decision.Reason = "FoldedChatsSystemContainer";
+                return decision;
+            }
 
             // Official accounts are keyword-allow-only. A matching current
             // summary can notify; all other official messages remain blocked.
@@ -675,7 +781,7 @@ namespace WeChatMessageNotifier
             NotificationDecision decision)
         {
             return "Notification candidate: ContactHash=" +
-                session.ContactHash +
+                "anonymous" +
                 ", DetectedKind=" +
                 session.DetectedKind +
                 ", ResolvedKind=" +

@@ -1,5 +1,12 @@
 # Changelog
 
+## 4.0.0 - 2026-12-23 (source submission)
+
+- Separate local reader process and recovery from unresponsive reads.
+- Improve availability signaling, diagnostics, and incoming notification reliability.
+- Retain the V3 WinUI settings, rules, Windows notification delivery and launcher.
+- Source submission only; no new packaged release. Adopt the previously announced restricted-use license without affecting earlier MIT grants.
+
 ## 3.1.0 - 2026-07-29
 
 - Added a separate, headless WinUI logic test runner covering launch arguments, local command writes, keyword persistence, rollback backup creation, and the responsive one/two/three-column layout thresholds.

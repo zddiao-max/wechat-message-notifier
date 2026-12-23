@@ -31,6 +31,7 @@ namespace WeChatMessageNotifier
         internal bool IsZoomed { get; set; }
         internal bool IsCloaked { get; set; }
         internal int SessionRowCount { get; set; }
+        internal bool HasStableSessionIdentity { get; set; }
         internal bool HasBackButton { get; set; }
         internal bool HasServiceAccountMarker { get; set; }
         internal bool HasNavigationStructure { get; set; }

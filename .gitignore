@@ -37,3 +37,8 @@ codex-*-review/
 # Windows metadata
 Thumbs.db
 Desktop.ini
+
+# Local binary bundles, not source
+*-win-x64-local.zip
+*-win-x64-local.sha256
+stop-watch.flag

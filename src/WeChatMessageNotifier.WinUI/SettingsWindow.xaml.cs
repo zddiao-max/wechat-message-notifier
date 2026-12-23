@@ -1,7 +1,6 @@
 using System;
 using System.IO;
 using Microsoft.UI;
-using Microsoft.UI.Composition.SystemBackdrops;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -17,6 +16,7 @@ public sealed partial class SettingsWindow : Window
     private readonly SettingsDocument settings;
     private readonly AppWindow appWindow;
     private ResponsiveLayoutMode? cardsLayoutMode;
+    private bool? compactHeader;
 
     internal SettingsWindow(SettingsLaunchArguments launchArguments)
     {
@@ -34,15 +34,18 @@ public sealed partial class SettingsWindow : Window
             appWindow.SetIcon(iconPath);
         }
 
-        ExtendsContentIntoTitleBar = true;
-        SetTitleBar(AppTitleBar);
-        SystemBackdrop = MicaController.IsSupported()
-            ? new MicaBackdrop { Kind = MicaKind.BaseAlt }
-            : new DesktopAcrylicBackdrop();
+        // A standard Windows caption area keeps minimize/maximize/close out
+        // of the responsive header. Extending content into the caption area
+        // caused the status InfoBar to overlap those system buttons.
+        ExtendsContentIntoTitleBar = false;
+        // Mica follows the desktop wallpaper while avoiding the continuous
+        // behind-window sampling that Desktop Acrylic uses.
+        SystemBackdrop = WindowBackdropFactory.CreateWallpaperMica();
 
         RootGrid.SizeChanged += RootGrid_SizeChanged;
         LoadSettings();
         ApplyResponsiveCardsLayout(RootGrid.ActualWidth);
+        ApplyResponsiveHeaderLayout(RootGrid.ActualWidth);
     }
 
     private void LoadSettings()
@@ -54,15 +57,13 @@ public sealed partial class SettingsWindow : Window
             OfficialKeywordsTextBox.Text = string.Join(Environment.NewLine, settings.OfficialAccountAllowKeywords);
             GroupKeywordsTextBox.Text = string.Join(Environment.NewLine, settings.GroupChatBlockKeywords);
             PrivacyModeToggle.IsOn = settings.PrivacyMode;
-            StateInfoBar.Message = string.IsNullOrWhiteSpace(launchArguments.MonitoringState)
-                ? "设置已从本地文件读取"
-                : launchArguments.MonitoringState;
+            ApplyMonitoringState();
         }
         catch (Exception exception)
         {
             StateInfoBar.Severity = InfoBarSeverity.Error;
-            StateInfoBar.Title = "无法读取设置";
-            StateInfoBar.Message = exception.Message;
+            StateInfoBar.Title = string.Empty;
+            StateInfoBar.Message = "无法读取本地设置：" + exception.Message;
         }
     }
 
@@ -77,16 +78,30 @@ public sealed partial class SettingsWindow : Window
                 PrivacyModeToggle.IsOn);
             settings.SaveAtomically();
             SaveHintText.Text = "已保存。提醒器会在下一次轮询中读取新规则。";
-            StateInfoBar.Severity = InfoBarSeverity.Success;
-            StateInfoBar.Title = "已保存";
-            StateInfoBar.Message = "规则已写入本地 settings.json。";
+            ApplyMonitoringState();
         }
         catch (Exception exception)
         {
             StateInfoBar.Severity = InfoBarSeverity.Error;
-            StateInfoBar.Title = "保存失败";
-            StateInfoBar.Message = exception.Message;
+            StateInfoBar.Title = string.Empty;
+            StateInfoBar.Message = "保存失败：" + exception.Message;
         }
+    }
+
+    private void ApplyMonitoringState()
+    {
+        var monitoringState = string.IsNullOrWhiteSpace(launchArguments.MonitoringState)
+            ? "状态：未检测到微信"
+            : launchArguments.MonitoringState;
+        var connected = monitoringState.IndexOf("已连接微信", StringComparison.Ordinal) >= 0;
+
+        StateInfoBar.Title = string.Empty;
+        StateInfoBar.Message = monitoringState;
+        // WinUI's Error template is a pale red surface in the light theme;
+        // Success remains the existing pale green connected-state surface.
+        StateInfoBar.Severity = connected
+            ? InfoBarSeverity.Success
+            : InfoBarSeverity.Error;
     }
 
     private void CancelButton_Click(object sender, RoutedEventArgs e)
@@ -97,6 +112,60 @@ public sealed partial class SettingsWindow : Window
     private void RootGrid_SizeChanged(object sender, SizeChangedEventArgs e)
     {
         ApplyResponsiveCardsLayout(e.NewSize.Width);
+        ApplyResponsiveHeaderLayout(e.NewSize.Width);
+    }
+
+    // At narrow widths, put the live status below the title instead of
+    // compressing the Chinese window title into one character per line.
+    // Existing XAML controls are moved between Grid cells; none are created
+    // or added during resize.
+    private void ApplyResponsiveHeaderLayout(double availableWidth)
+    {
+        var targetCompact = UiLayoutPolicy.UseCompactSettingsHeader(availableWidth);
+        if (compactHeader == targetCompact)
+        {
+            return;
+        }
+
+        compactHeader = targetCompact;
+        HeaderGrid.ColumnDefinitions.Clear();
+        HeaderGrid.RowDefinitions.Clear();
+
+        if (targetCompact)
+        {
+            HeaderGrid.ColumnDefinitions.Add(new ColumnDefinition
+            {
+                Width = new GridLength(1, GridUnitType.Star)
+            });
+            HeaderGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            HeaderGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            PlaceHeaderElement(HeaderTextPanel, 0, 0);
+            PlaceHeaderElement(StateInfoBar, 1, 0);
+            StateInfoBar.HorizontalAlignment = HorizontalAlignment.Stretch;
+            StateInfoBar.Margin = new Thickness(0, 12, 0, 0);
+            return;
+        }
+
+        HeaderGrid.ColumnDefinitions.Add(new ColumnDefinition
+        {
+            Width = new GridLength(1, GridUnitType.Star)
+        });
+        HeaderGrid.ColumnDefinitions.Add(new ColumnDefinition
+        {
+            Width = GridLength.Auto
+        });
+        HeaderGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        PlaceHeaderElement(HeaderTextPanel, 0, 0);
+        PlaceHeaderElement(StateInfoBar, 0, 1);
+        StateInfoBar.HorizontalAlignment = HorizontalAlignment.Right;
+        StateInfoBar.Margin = new Thickness(0);
+    }
+
+    private static void PlaceHeaderElement(FrameworkElement element, int row, int column)
+    {
+        Grid.SetRow(element, row);
+        Grid.SetColumn(element, column);
+        Grid.SetColumnSpan(element, 1);
     }
 
     // WinUI measures in device-independent pixels, so these breakpoints remain
